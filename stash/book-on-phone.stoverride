@@ -1,5 +1,5 @@
 name: 湖北妇幼 手机锁号
-desc: '不用电脑，直接在手机上锁号。先在微信小程序里打开一次“预约挂号”，再用 Safari 打开 https://hbfy3.hbfy.com/Micro04/book 。付款要同时开着“支付旧订单”覆写。'
+desc: '不用电脑，直接在手机上刷号、锁号。先在微信小程序里打开一次“预约挂号”，再用 Safari 打开 https://hbfy3.hbfy.com/Micro04/book 。付款要同时开着“支付旧订单”覆写。'
 openUrl: https://hbfy3.hbfy.com/Micro04/book
 
 http:
@@ -16,20 +16,29 @@ http:
     - match: '^https://hbfy3\.hbfy\.com/Micro04/book(\?|$)'
       name: hbfy-book
       type: request
-      timeout: 60
+      timeout: 120
 
 script-providers:
   hbfy-book:
     interval: 86400
     payload: |
-      // 锁号步骤和电脑上的 reserve_appointment.mjs 一样。
+      // 锁号步骤和电脑上的 reserve_appointment.mjs 一样，科室和医生改成从医院实时加载。
       const ORIGIN = 'https://hbfy3.hbfy.com';
       const HOSPITAL = '街道口院区';
       const FUNCTION_ID = 'function03';
       const SESSION_KEY = 'hbfy-session';
       // “支付旧订单”覆写也用这个名字存取支付参数。
       const PAYMENT_KEY = 'hbfy-payment-';
-      const REOPEN = '到微信小程序里打开一次“预约挂号”，再回来重试';
+      // 锁上了、还没取支付参数的订单。
+      const ORDER_KEY = 'hbfy-order';
+      const REOPEN = '到微信小程序里打开一次“预约挂号”，再回到这里';
+      // 小程序里的四种时段，各自放在排班结果的哪个字段。
+      const PERIODS = {
+        上午: ['morning', 'atimeInfos'],
+        下午: ['afternoon', 'ptimeInfos'],
+        白天: ['afternoonAL', 'allDay'],
+        夜间: ['afternoonYJ', 'allDay'],
+      };
 
       const PAGE = `<!doctype html>
       <html lang="zh-CN">
@@ -40,54 +49,193 @@ script-providers:
         :root { color-scheme: light dark; font: 17px/1.5 system-ui; }
         body { margin: 0 auto; max-width: 480px; padding: 16px 20px; }
         label { display: block; margin: 12px 0; }
-        input, select { box-sizing: border-box; display: block; font: inherit; height: 44px; padding: 0 10px; width: 100%; }
+        input, select { box-sizing: border-box; display: flex; font: inherit; height: 44px; padding: 0 10px; width: 100%; }
+        /* 日期框用 iOS 的默认外观会超出屏幕 */
+        input { appearance: none; background: rgb(128 128 128 / .2); border: 0; border-radius: 22px; color: inherit; }
+        ::-webkit-date-and-time-value { text-align: left; }
         button { font: inherit; height: 48px; margin: 8px 8px 0 0; width: 120px; }
-        output { display: block; margin: 20px 0; white-space: pre-wrap; }
+        output { display: block; margin: 20px 0; min-height: 160px; white-space: pre-wrap; }
         [inert] { opacity: .5; }
       </style>
       <h2>湖北妇幼 · ${HOSPITAL}</h2>
-      <p>先在微信小程序里打开“预约挂号”，再回到这里。</p>
       <form>
+        <label>科室<select name="department"><option>生殖科</option><option>中医科</option></select></label>
+        <label>门诊<select name="clinic" required></select></label>
+        <label>医生<select name="doctor" required></select></label>
         <label>日期<input type="date" name="date" required></label>
-        <label>时段<select name="period"><option>上午</option><option>下午</option></select></label>
-        <label>一级科室<input name="department" value="中医科" required></label>
-        <label>二级科室<input name="clinic" value="专家门诊" required></label>
-        <label>医生<input name="doctor" value="金志春" required></label>
-        <label>就诊人<input name="patient" placeholder="不填就用默认就诊人"></label>
+        <label>时段<select name="period">${Object.keys(PERIODS).map(name => `<option>${name}</option>`).join('')}</select></label>
+        <label>就诊人<select name="patient" required></select></label>
         <button value="check">查号</button>
         <button value="lock">锁号</button>
       </form>
+      <button id="stop" hidden>停止</button>
       <output></output>
       <script>
         const form = document.querySelector('form');
+        const stop = document.querySelector('#stop');
         const output = document.querySelector('output');
-        const show = text => {
-          output.textContent = text;
-          output.scrollIntoView({ block: 'end' });
+        // 记住上次选的，切到小程序再回来时不用重选。
+        const saved = JSON.parse(localStorage.hbfy || '{"department":"中医科","clinic":"专家门诊","doctor":"金志春"}');
+        const lists = {};
+        let log;
+        let stopped;
+        let wake;
+
+        const show = (...lines) => {
+          output.textContent = lines.join('\\n');
         };
-        form.onsubmit = async event => {
-          event.preventDefault();
-          const fields = [...new FormData(form), ['action', event.submitter.value]];
-          const query = fields.map(([key, value]) => key + '=' + encodeURIComponent(value.trim())).join('&');
-          form.inert = true;
-          show('正在处理，先别离开这个页面……');
-          try {
-            const response = await fetch('?' + query, { method: 'POST' });
-            if (!/^text\\/plain/.test(response.headers.get('content-type'))) {
-              throw new Error('HTTP ' + response.status);
-            }
-            show(await response.text());
-          } catch (error) {
-            show('没收到结果（' + error.message + '）。确认 Stash 和覆写都开着，再点一次。');
+        // 用 center，靠底对齐会被 Safari 的底部工具栏挡住。
+        const scroll = () => output.scrollIntoView({ block: 'center' });
+        const note = text => {
+          if (!log[0]?.endsWith(text)) {
+            log.unshift(new Date().toTimeString().slice(0, 8) + ' ' + text);
           }
-          form.inert = false;
         };
+        const fill = (name, items) => {
+          lists[name] = items;
+          form[name].replaceChildren(
+            new Option(items.length ? '请选择' : '——', ''),
+            ...items.map(item => new Option(item.name)),
+          );
+          form[name].selectedIndex = items.findIndex(item => item.name === saved[name]) + 1;
+        };
+        const picked = name => lists[name][form[name].selectedIndex - 1];
+
+        const call = async (action, data) => {
+          const url = '?action=' + action + '&data=' + encodeURIComponent(JSON.stringify(data));
+          const result = await fetch(url, { method: 'POST' }).then(
+            response => /json/.test(response.headers.get('content-type'))
+              ? response.json()
+              : { error: 'Stash 没有接管这个页面（HTTP ' + response.status + '），确认 Stash 和这个覆写都开着', retry: true },
+            () => ({ error: '手机网络断了', retry: true }),
+          );
+          if (result.error) {
+            throw Object.assign(new Error(result.error), { retry: result.retry });
+          }
+          return result;
+        };
+
+        // 断网、还没放号这类失败，隔半秒再试，直到有结果或者点了“停止”。
+        const repeat = async (title, action, data) => {
+          for (let count = 1; !stopped; count += 1) {
+            show(title + (count > 1 ? '（第 ' + count + ' 次）' : ''), ...log);
+            stop.hidden = count === 1;
+            if (count === 2) {
+              scroll();
+            }
+            try {
+              return await call(action, data);
+            } catch (error) {
+              if (!error.retry) {
+                throw error;
+              }
+              note(error.message);
+            }
+            await new Promise(resolve => setTimeout(resolve, 500));
+          }
+          throw new Error(['已停止', ...log].join('\\n'));
+        };
+
+        const run = async task => {
+          form.inert = true;
+          log = [];
+          stopped = false;
+          show(await task().catch(error => error.message));
+          form.inert = false;
+          stop.hidden = true;
+          wake?.then(lock => lock?.release());
+          wake = null;
+          if (output.textContent) {
+            scroll();
+          }
+        };
+
+        const load = from => run(async () => {
+          fill('doctor', []);
+          if (from === 'department') {
+            fill('clinic', []);
+            fill('patient', []);
+            const { clinics, patients } = await repeat('正在加载……', 'clinics', { department: form.department.value });
+            fill('clinic', clinics);
+            fill('patient', patients);
+            form.patient.selectedIndex ||= 1;
+          }
+          if (picked('clinic')) {
+            const { doctors } = await repeat('正在加载……', 'doctors', picked('clinic'));
+            fill('doctor', doctors);
+          }
+        });
+
+        // 不让手机自动锁屏，锁屏后网页会停下来。
+        const keepAwake = () => {
+          wake = navigator.wakeLock?.request('screen').catch(() => {});
+        };
+
+        form.onsubmit = event => {
+          event.preventDefault();
+          const submit = event.submitter.value === 'lock';
+          const title = submit ? '正在刷号，别锁屏、别切走' : '正在查号……';
+          const target = {
+            clinic: picked('clinic'),
+            doctor: picked('doctor'),
+            patient: picked('patient'),
+            date: form.date.value,
+            period: form.period.value,
+            submit,
+          };
+          if (submit) {
+            keepAwake();
+          }
+          show(title);
+          scroll();
+          run(async () => {
+            // 先确认会话还有效，不能等到放号时才发现过期了。
+            await repeat(title, 'open', {});
+            const { text, order } = await repeat(title, 'book', target);
+            if (!order) {
+              return text;
+            }
+            note(text);
+            stopped = false; // 点“停止”时刚好锁上了，支付参数还是要取。
+            const { guide } = await repeat('号锁上了，正在取支付参数，别离开这个页面', 'pay', order);
+            return text + '\\n\\n' + guide;
+          });
+        };
+        form.onchange = ({ target }) => {
+          Object.assign(saved, Object.fromEntries(new FormData(form)));
+          localStorage.hbfy = JSON.stringify(saved);
+          if (target.name === 'department' || target.name === 'clinic') {
+            load(target.name);
+          }
+        };
+        stop.onclick = () => {
+          stopped = true;
+          stop.hidden = true;
+        };
+        document.addEventListener('visibilitychange', () => {
+          if (document.hidden) {
+            return;
+          }
+          if (wake) {
+            keepAwake();
+          } else if (!form.inert && !lists.patient.length) {
+            load('department');
+          }
+        });
+
+        for (const name of ['department', 'date', 'period']) {
+          form[name].value = saved[name] || form[name].value;
+        }
+        load('department');
       </script>`;
 
       const param = name => decodeURIComponent(($request.url.match(new RegExp('[?&]' + name + '=([^&]*)')) || [])[1] || '');
       const header = name => String($request.headers[Object.keys($request.headers).find(key => key.toLowerCase() === name)] || '');
       const reply = (type, body) => $done({ response: { status: 200, headers: { 'Content-Type': type + ';charset=UTF-8' }, body } });
-      const sleep = delay => new Promise(resolve => setTimeout(resolve, delay));
+      // retry 表示这种失败可以接着刷，其他的要停下来让用户处理。
+      const fail = (message, retry = false) => {
+        throw Object.assign(new Error(message), { retry });
+      };
 
       const post = (method, { endpoint = 'reservegh', cls = 'yygh', ...values }) => new Promise((resolve, reject) => {
         const query = Object.entries({ cls, m: method, ...values })
@@ -111,41 +259,25 @@ script-providers:
             }
             resolve(JSON.parse(body));
           } catch (failure) {
-            reject(new Error(`${method} 请求失败（${failure.message}）`));
+            reject(Object.assign(new Error(`医院没有正常响应（${method}：${failure.message}）`), { retry: true }));
           }
         });
       });
 
-      // 只用于查询：失败会重试两次。锁号和申请支付重发可能产生重复订单，直接用 post。
       async function query(method, values) {
-        const result = await post(method, values)
-          .catch(() => sleep(500).then(() => post(method, values)))
-          .catch(() => sleep(1000).then(() => post(method, values)));
+        const result = await post(method, values);
         if (String(result.rc) !== '1') {
-          throw new Error(result.msg || result.errormsg || `${method} 失败`);
+          fail(result.msg || result.errormsg || `${method} 失败`);
         }
         return result;
       }
 
-      function pick(list, field, name, label) {
-        const found = (list || []).filter(item => item[field] === name);
-        if (found.length > 1) {
-          throw new Error(`有 ${found.length} 个叫“${name}”的${label}，没法确定选哪个`);
-        }
-        if (!found.length) {
-          const names = [...new Set((list || []).map(item => item[field]))].join('、');
-          throw new Error(`没有叫“${name}”的${label}，${names ? '可选：' + names : '列表是空的'}`);
-        }
-        return found[0];
-      }
-
-      const payGuide = orderId => $persistentStore.read(PAYMENT_KEY + orderId)
-        ? `接下来付款：\n1. 回到微信小程序，随便选一个还有号的时段提交。\n2. 点“支付旧订单”。\n3. 核对订单号是 ${orderId}，再付款。`
-        : '手机里没有这一单的支付参数，付不了。到小程序随便选个时段提交，点“取消旧订单”，再重新锁号。';
-
       async function openHospital() {
+        if (!$persistentStore.read(SESSION_KEY)) {
+          fail(`还没有登录会话，${REOPEN}。`);
+        }
         const open = () => query('onfirstdept', { funcId: FUNCTION_ID }).catch(error => {
-          throw new Error(`会话可能过期了，${REOPEN}（${error.message}）`);
+          fail(error.retry ? error.message : `登录会话可能过期了，${REOPEN}（${error.message}）。`, error.retry);
         });
         const init = await open();
         if (init.defaulthospitalinfo?.hospitalName === HOSPITAL) {
@@ -153,140 +285,203 @@ script-providers:
         }
         const route = { endpoint: 'homemin', cls: 'HomeminLogic' };
         const { data } = await query('GetHospitalList', { ...route, funcId: FUNCTION_ID, sortType: 1 });
-        const { ecard_hosid, hospital_id } = pick(data, 'hospital_name', HOSPITAL, '院区');
+        const hospital = data?.find(item => item.hospital_name === HOSPITAL);
+        if (!hospital) {
+          fail(`医院的院区列表里没有${HOSPITAL}`);
+        }
+        const { ecard_hosid, hospital_id } = hospital;
         await query('ChangeHospital', { ...route, ecard_hosid, hospital_id, hospital_name: escape(HOSPITAL) });
         await query('sethosinmodule', { endpoint: 'pul', cls: 'pulcl', hospitalId: hospital_id });
         const switched = await open();
         if (switched.defaulthospitalinfo?.hospitalName !== HOSPITAL) {
-          throw new Error(`没能切换到${HOSPITAL}，先在小程序里切换再重试`);
+          fail(`没能切换到${HOSPITAL}，先在小程序里切换再试`);
         }
         return switched;
       }
 
-      async function book() {
-        if (!$persistentStore.read(SESSION_KEY)) {
-          throw new Error(`还没有会话，${REOPEN}`);
-        }
-        const date = param('date');
-        const period = param('period');
-        const doctorName = param('doctor');
+      async function clinics({ department }) {
         const init = await openHospital();
-        const person = param('patient')
-          ? pick(init.patientlist, 'patientName', param('patient'), '就诊人')
-          : init.defaultpatient;
-        if (!person?.patientId) {
-          throw new Error('没有可预约的就诊人，先在小程序里添加');
+        const firstdept = init.firstdept || [];
+        // 医院的叫法可能不一样，比如“生殖医学中心”，对不上就按前两个字找。徐东是另一个院区。
+        const exact = firstdept.filter(item => item.dept_name === department);
+        const departments = exact.length ? exact : firstdept.filter(
+          ({ dept_name: name }) => name.includes(department.slice(0, 2)) && !name.includes('徐东'),
+        );
+        if (!departments.length) {
+          fail(`没找到${department}，医院现有的科室：${firstdept.map(item => item.dept_name).join('、')}`);
+        }
+        const people = new Map([init.defaultpatient, ...(init.patientlist || [])]
+          .filter(item => item?.patientId)
+          .map(item => [item.patientId, item.patientName]));
+        if (!people.size) {
+          fail('没有可预约的就诊人，先在小程序里添加');
         }
 
-        const { dept_code: parentId } = pick(init.firstdept, 'dept_name', param('department'), '一级科室');
-        const { seconddept } = await query('onseconddept', { deptType: 2, deptcode: parentId });
-        const { dept_code: deptCode } = pick(seconddept, 'dept_name', param('clinic'), '二级科室');
-        const dept = { deptCode, deptLevel: 2 };
-        const { timeList, parttimetype } = await query('GetEverydayReserveStatusList', {
-          ...dept, choiceType: 1, outpatientType: 2, parentDeptCode: parentId,
+        const found = [];
+        for (const first of departments) {
+          const { seconddept } = await query('onseconddept', { deptType: 2, deptcode: first.dept_code });
+          for (const second of seconddept || []) {
+            // 有第三级时选第三级，没有时直接用第二级，和医院网页一样。
+            const { thirddept } = await post('onthirddept', { deptcode: second.dept_code, outpatientType: 2 });
+            const hasThird = thirddept?.length > 0;
+            for (const dept of hasThird ? thirddept : [second]) {
+              const path = [departments.length > 1 && first, second, hasThird && dept].filter(Boolean);
+              found.push({
+                name: path.map(item => item.dept_name).join(' / '),
+                deptCode: hasThird ? dept.dept_code : dept.dept_code.split('@')[0],
+                deptLevel: hasThird ? 3 : 2,
+                parentId: dept.parent_id,
+                choiceType: dept.reserveflag,
+              });
+            }
+          }
+        }
+        return { clinics: found, patients: Array.from(people, ([id, name]) => ({ id, name })) };
+      }
+
+      async function doctors({ name, ...dept }) {
+        const { alldoclist, parttimetype } = await query('getalldoctorlist', {
+          ...dept, doctType: 2, funcId: FUNCTION_ID,
         });
-        if (!timeList?.some(day => day.outpDate === date)) {
-          throw new Error(`${date} 不在可预约的日期里`);
+        if (!alldoclist?.length) {
+          fail(`${name}现在没有可选的医生`);
+        }
+        return {
+          doctors: alldoclist.map(item => ({
+            // 有的门诊会把几个科室的医生放在一起，标出来免得选错。
+            name: item.doctor_name + (name.endsWith(item.dept_name || '') ? '' : `（${item.dept_name}）`),
+            doctorNo: item.doctor_no,
+            deptCode: item.dept_code,
+            parttimetype: parttimetype || 3, // 医院没给时，网页也用 3
+          })),
+        };
+      }
+
+      // 会话过期也会查不到，openHospital 会报出来；会话没问题就当成医院系统忙。
+      async function unavailable(reason, retry) {
+        await openHospital();
+        fail(reason || '医院没有说明原因', retry);
+      }
+
+      const payGuide = orderId => $persistentStore.read(PAYMENT_KEY + orderId)
+        ? `接下来付款：\n1. 回到微信小程序，随便选一个还有号的时段提交。\n2. 点“支付旧订单”。\n3. 核对订单号是 ${orderId}，再付款。`
+        : '手机里没有这一单的支付参数，付不了。到小程序随便选个时段提交，点“取消旧订单”，再重新锁号。';
+
+      async function book({ clinic, doctor, patient, date, period, submit }) {
+        // 上次锁上后页面就关了的话，先把那一单的支付参数取回来，不然付不了款。
+        const unfinished = submit && $persistentStore.read(ORDER_KEY);
+        if (unfinished) {
+          return JSON.parse(unfinished);
         }
 
-        const doctorQuery = { ...dept, choiceType: 1, doctType: 2, funcId: FUNCTION_ID, outpDate: date };
-        const { doclist } = await query('geteffdoctorlistext', { ...doctorQuery, parentId });
-        const onDuty = doclist?.filter(({ scheduleExtInfo: info }) => info?.morning || info?.afternoon);
-        const { doctor_no: doctorNo } = pick(onDuty, 'doctor_name', doctorName, '当天出诊医生');
-        const [periodField, slotField] = period === '上午' ? ['morning', 'atimeInfos'] : ['afternoon', 'ptimeInfos'];
-        const tried = new Set();
+        const { parentId, choiceType, deptLevel } = clinic;
+        const { deptCode, doctorNo, parttimetype } = doctor;
+        const base = { deptCode, deptLevel, doctorNo };
+        const detail = await post('getparttimebytime', {
+          ...base, choiceType, doctType: 2, funcId: FUNCTION_ID, outpDate: date, parttimetype,
+        });
+        const days = (detail.timelist || []).map(day => day.outpDate).sort();
+        if (!days.length) {
+          await unavailable(detail.msg, submit);
+        }
+        if (!days.includes(date)) {
+          fail(`${date} 还不能约，目前开放 ${days[0]} 到 ${days[days.length - 1]}`, submit);
+        }
+        const slotsOf = name => detail[PERIODS[name][0]]?.scheduleInfo?.[PERIODS[name][1]] || [];
+        const all = slotsOf(period);
+        // 没给余号数的，医院网页也当成有号。
+        const left = all.filter(slot => Number(slot.leaveNum ?? 1) > 0);
+        const slots = left.filter(slot => String(slot.regFlag) === '1');
+        if (!slots.length) {
+          const others = Object.keys(PERIODS).filter(name => slotsOf(name).length).join('、');
+          const reason = left.length ? '有余号，但医院还没开放预约'
+            : all.length ? '约满了'
+            : others ? `没有排班，这天有排班的是${others}` : '没有排班';
+          fail(`${date} ${period}${reason}`, submit);
+        }
 
-        while (true) {
-          const detail = await query('getparttimebytime', { ...doctorQuery, doctorNo, parttimetype });
-          const schedule = detail[periodField]?.scheduleInfo;
-          const slots = schedule?.[slotField]?.filter(
-            slot => Number(slot.leaveNum) > 0 && String(slot.regFlag) === '1' && !tried.has(slot.partTimeId),
-          );
-          if (!slots?.length) {
-            throw new Error(tried.size ? `${period}的号刚被约满了` : `${period}没有可预约的号`);
+        const schedule = detail[PERIODS[period][0]].scheduleInfo;
+        const registerfee = schedule.reserveFee;
+        const outptyp = schedule.outpType || '';
+        const confirmation = await post('dispose', { ...base, funcId: FUNCTION_ID, outptyp, parentId, registerfee });
+        if (String(confirmation.rc) !== '1') {
+          await unavailable(confirmation.msg, submit);
+        }
+        const { hospitalPayType, configInfo, registerConfig, payMode, paymoney } = confirmation;
+        const person = [confirmation.defaultpatient, ...(confirmation.patientlist || [])]
+          .find(item => item?.patientId === patient.id);
+        const fees = [schedule.clinicFee, schedule.otherFee, schedule.registrationFee].map(Number);
+        if (!person?.cardNumber || !hospitalPayType || !configInfo || !fees.every(Number.isFinite)) {
+          fail('医院返回的就诊卡、费用或支付信息不完整，没有提交');
+        }
+        const [clinicfee, other_fees, registrationfee] = fees;
+
+        if (!submit) {
+          const times = slots.map(slot => `${slot.startTime} - ${slot.endTime}`).join('、');
+          return { text: `${doctor.name} ${date} ${period}有号\n${times}\n就诊人 ${patient.name} · 应付 ${paymoney} 元\n锁号会从最早的时段开始提交。` };
+        }
+
+        let reason;
+        for (const slot of slots) {
+          const time = `${slot.startTime} - ${slot.endTime}`;
+          // 医院网页用 escape 编码中文字段。
+          const order = await post('doOrder', {
+            ...base,
+            PartTimeId: slot.partTimeId,
+            accountId: hospitalPayType.account_id,
+            cardNumber: person.cardNumber,
+            clinicfee,
+            defaulttype: 1,
+            doctor_title: escape(schedule.doctorTitle || '医生'),
+            hospitalName: escape(HOSPITAL),
+            isCancelLock: configInfo.isCancelLock,
+            mutual: 1,
+            other_fees,
+            outptyp,
+            parentId,
+            patientId: person.patientId,
+            payMode,
+            paymoney,
+            paymore: confirmation.paymore,
+            ptimeinterval: time,
+            querycode: slot.querycode,
+            registerDate: date,
+            registerfee,
+            registrationfee,
+            scheduleId: slot.scheduleId ?? schedule.scheduleId,
+            schedule_alias: schedule.schedule_alias || '',
+            timeInterval: schedule.timeInterval,
+            undertaker: confirmation.undertaker,
+          }).catch(error => fail(`提交 ${time} 后没收到结果，号可能已经锁上了。要是接着一直约满，就到小程序随便选个时段提交，有旧订单就取消，再回来刷。${error.message}`, true));
+          const { orderId } = order;
+          const code = String(order.rc);
+          if (code === '2') {
+            return { text: `已经有一个没付款的订单 ${orderId}，医院不会再锁新的号。\n\n${payGuide(orderId)}` };
+          }
+          if (code !== '1') {
+            reason = order.msg || order.errormsg || '没有说明原因';
+            continue;
           }
 
-          const registerfee = schedule.reserveFee;
-          const outptyp = schedule.outpType || '';
-          const confirmation = await query('dispose', {
-            ...dept, doctorNo, funcId: FUNCTION_ID, outptyp, parentId, registerfee,
-          });
-          const { hospitalPayType, configInfo, registerConfig, payMode, paymoney } = confirmation;
-          const patient = [confirmation.defaultpatient, ...(confirmation.patientlist || [])]
-            .find(item => item?.patientId === person.patientId);
-          const fees = [schedule.clinicFee, schedule.otherFee, schedule.registrationFee].map(Number);
-          if (!patient?.cardNumber || !hospitalPayType || !configInfo || !fees.every(Number.isFinite)) {
-            throw new Error('医院返回的就诊卡、费用或支付信息不完整，没有提交');
+          const payMoney = order.registerfee ?? paymoney;
+          const minutes = parseInt(confirmation.reserve_locktime, 10);
+          const text = [
+            '锁号成功',
+            `${doctor.name} ${date} ${period} ${time}`,
+            `就诊人 ${patient.name}`,
+            `订单号 ${orderId} · 应付 ${payMoney} 元${minutes ? ` · ${minutes} 分钟内付款` : ''}`,
+          ].join('\n');
+          $notification.post('锁号成功', `${doctor.name} ${date} ${time}`, '回到锁号页面看付款步骤');
+          if (String(payMode) !== '10' || Number(payMoney) === 0) {
+            return { text: `${text}\n\n到小程序的挂号记录里核对。` };
           }
-          const [clinicfee, other_fees, registrationfee] = fees;
-
-          if (param('action') !== 'lock') {
-            return [
-              `${doctorName} ${date} ${period}有号`,
-              slots.map(slot => `${slot.startTime} - ${slot.endTime}`).join('、'),
-              `就诊人 ${person.patientName} · 应付 ${paymoney} 元`,
-              '锁号会从最早的时段开始提交。',
-            ].join('\n');
-          }
-
-          for (const slot of slots) {
-            tried.add(slot.partTimeId);
-            const time = `${slot.startTime} - ${slot.endTime}`;
-            // 医院网页用 escape 编码中文字段。
-            const order = await post('doOrder', {
-              ...dept,
-              PartTimeId: slot.partTimeId,
-              accountId: hospitalPayType.account_id,
-              cardNumber: patient.cardNumber,
-              clinicfee,
-              defaulttype: 1,
-              doctorNo,
-              doctor_title: escape(schedule.doctorTitle),
-              hospitalName: escape(HOSPITAL),
-              isCancelLock: configInfo.isCancelLock,
-              mutual: 1,
-              other_fees,
-              outptyp,
-              parentId,
-              patientId: patient.patientId,
-              payMode,
-              paymoney,
-              paymore: confirmation.paymore,
-              ptimeinterval: time,
-              registerDate: date,
-              registerfee,
-              registrationfee,
-              scheduleId: slot.scheduleId,
-              schedule_alias: schedule.schedule_alias || '',
-              timeInterval: schedule.timeInterval,
-              undertaker: confirmation.undertaker,
-            }).catch(error => {
-              throw new Error(`${error.message}，号可能已经锁上了。再点一次“锁号”确认，提示有没付款的订单就是锁上了`);
-            });
-            const code = String(order.rc);
-            if (code === '-1' && /分时已约满|已无号源/.test(order.msg)) {
-              continue;
-            }
-            if (code === '2') {
-              return `已经有一个没付款的订单 ${order.orderId}，这次没有锁新的号。\n\n${payGuide(order.orderId)}`;
-            }
-            if (code !== '1') {
-              throw new Error(order.msg || order.errormsg || '医院没有受理');
-            }
-
-            const { orderId } = order;
-            const payMoney = order.registerfee ?? paymoney;
-            const summary = `锁号成功\n${doctorName} ${date} ${period} ${time}\n就诊人 ${person.patientName}\n订单号 ${orderId} · 应付 ${payMoney} 元\n`;
-            if (String(payMode) !== '10' || Number(payMoney) === 0) {
-              return `${summary}\n到小程序的挂号记录里核对。`;
-            }
-            const payment = await post('authorize', {
-              endpoint: 'pay',
-              cls: 'payfor',
+          const result = {
+            text,
+            order: {
               accountId: hospitalPayType.account_id,
               sourceOrderId: orderId,
               payMoney,
-              patientId: patient.patientId,
+              patientId: person.patientId,
               busType: 5,
               isautorefun: registerConfig?.is_automatic_money,
               issupinquiry: registerConfig?.is_result,
@@ -294,14 +489,23 @@ script-providers:
               tradeOrderNo: order.tradeOrderNo,
               payType: payMode,
               mutual: 1,
-            }).catch(error => ({ msg: error.message }));
-            if (payment.package && payment.sign) {
-              $persistentStore.write(JSON.stringify(payment), PAYMENT_KEY + orderId);
-              return `${summary}\n${payGuide(orderId)}`;
-            }
-            return `${summary}\n医院没给支付参数：${payment.msg || '没有说明原因'}\n${payGuide(orderId)}`;
-          }
+            },
+          };
+          $persistentStore.write(JSON.stringify(result), ORDER_KEY);
+          return result;
         }
+        fail(`医院没有受理：${reason}`, /约满|已满|无号|未到|未开|尚未|繁忙|稍后|超时/.test(reason));
+      }
+
+      // 没有支付参数，锁上的号也付不了款，所以失败了页面会一直重试。
+      async function pay(order) {
+        const payment = await post('authorize', { endpoint: 'pay', cls: 'payfor', ...order });
+        $persistentStore.write('', ORDER_KEY);
+        if (!payment.package || !payment.sign) {
+          fail(`医院没给支付参数（${payment.msg || '没有说明原因'}）。一直不行就点“停止”，到小程序随便选个时段提交，点“取消旧订单”，再重新锁号。`, true);
+        }
+        $persistentStore.write(JSON.stringify(payment), PAYMENT_KEY + order.sourceOrderId);
+        return { guide: payGuide(order.sourceOrderId) };
       }
 
       if ($request.url.includes('m=onfirstdept')) {
@@ -312,7 +516,10 @@ script-providers:
         }
         $done({});
       } else if ($request.method === 'POST') {
-        book().catch(error => '没有完成：' + error.message).then(text => reply('text/plain', text));
+        const actions = { open: () => openHospital().then(() => ({})), clinics, doctors, book, pay };
+        actions[param('action')](JSON.parse(param('data')))
+          .catch(error => ({ error: error.message, retry: error.retry }))
+          .then(result => reply('application/json', JSON.stringify(result)));
       } else {
         reply('text/html', PAGE);
       }
