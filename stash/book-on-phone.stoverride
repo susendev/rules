@@ -1,0 +1,318 @@
+name: 湖北妇幼 手机锁号
+desc: '不用电脑，直接在手机上锁号。先在微信小程序里打开一次“预约挂号”，再用 Safari 打开 https://hbfy3.hbfy.com/Micro04/book 。付款要同时开着“支付旧订单”覆写。'
+openUrl: https://hbfy3.hbfy.com/Micro04/book
+
+http:
+  mitm:
+    - hbfy3.hbfy.com
+
+  script:
+    # 小程序打开选科室的页面时，记下登录会话，锁号时用。
+    - match: '^https://hbfy3\.hbfy\.com/Micro04/reservegh\?.*m=onfirstdept'
+      name: hbfy-book
+      type: request
+      timeout: 10
+    # 锁号页面。医院没有这个地址，页面由下面的脚本提供。
+    - match: '^https://hbfy3\.hbfy\.com/Micro04/book(\?|$)'
+      name: hbfy-book
+      type: request
+      timeout: 60
+
+script-providers:
+  hbfy-book:
+    interval: 86400
+    payload: |
+      // 锁号步骤和电脑上的 reserve_appointment.mjs 一样。
+      const ORIGIN = 'https://hbfy3.hbfy.com';
+      const HOSPITAL = '街道口院区';
+      const FUNCTION_ID = 'function03';
+      const SESSION_KEY = 'hbfy-session';
+      // “支付旧订单”覆写也用这个名字存取支付参数。
+      const PAYMENT_KEY = 'hbfy-payment-';
+      const REOPEN = '到微信小程序里打开一次“预约挂号”，再回来重试';
+
+      const PAGE = `<!doctype html>
+      <html lang="zh-CN">
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width">
+      <title>锁号</title>
+      <style>
+        :root { color-scheme: light dark; font: 17px/1.5 system-ui; }
+        body { margin: 0 auto; max-width: 480px; padding: 16px 20px; }
+        label { display: block; margin: 12px 0; }
+        input, select { box-sizing: border-box; display: block; font: inherit; height: 44px; padding: 0 10px; width: 100%; }
+        button { font: inherit; height: 48px; margin: 8px 8px 0 0; width: 120px; }
+        output { display: block; margin: 20px 0; white-space: pre-wrap; }
+        [inert] { opacity: .5; }
+      </style>
+      <h2>湖北妇幼 · ${HOSPITAL}</h2>
+      <p>先在微信小程序里打开“预约挂号”，再回到这里。</p>
+      <form>
+        <label>日期<input type="date" name="date" required></label>
+        <label>时段<select name="period"><option>上午</option><option>下午</option></select></label>
+        <label>一级科室<input name="department" value="中医科" required></label>
+        <label>二级科室<input name="clinic" value="专家门诊" required></label>
+        <label>医生<input name="doctor" value="金志春" required></label>
+        <label>就诊人<input name="patient" placeholder="不填就用默认就诊人"></label>
+        <button value="check">查号</button>
+        <button value="lock">锁号</button>
+      </form>
+      <output></output>
+      <script>
+        const form = document.querySelector('form');
+        const output = document.querySelector('output');
+        const show = text => {
+          output.textContent = text;
+          output.scrollIntoView({ block: 'end' });
+        };
+        form.onsubmit = async event => {
+          event.preventDefault();
+          const fields = [...new FormData(form), ['action', event.submitter.value]];
+          const query = fields.map(([key, value]) => key + '=' + encodeURIComponent(value.trim())).join('&');
+          form.inert = true;
+          show('正在处理，先别离开这个页面……');
+          try {
+            const response = await fetch('?' + query, { method: 'POST' });
+            if (!/^text\\/plain/.test(response.headers.get('content-type'))) {
+              throw new Error('HTTP ' + response.status);
+            }
+            show(await response.text());
+          } catch (error) {
+            show('没收到结果（' + error.message + '）。确认 Stash 和覆写都开着，再点一次。');
+          }
+          form.inert = false;
+        };
+      </script>`;
+
+      const param = name => decodeURIComponent(($request.url.match(new RegExp('[?&]' + name + '=([^&]*)')) || [])[1] || '');
+      const header = name => String($request.headers[Object.keys($request.headers).find(key => key.toLowerCase() === name)] || '');
+      const reply = (type, body) => $done({ response: { status: 200, headers: { 'Content-Type': type + ';charset=UTF-8' }, body } });
+      const sleep = delay => new Promise(resolve => setTimeout(resolve, delay));
+
+      const post = (method, { endpoint = 'reservegh', cls = 'yygh', ...values }) => new Promise((resolve, reject) => {
+        const query = Object.entries({ cls, m: method, ...values })
+          .filter(([, value]) => value != null)
+          .map(([key, value]) => key + '=' + encodeURIComponent(value))
+          .join('&');
+        $httpClient.post({
+          url: `${ORIGIN}/Micro04/${endpoint}?${query}`,
+          headers: {
+            Cookie: 'JSESSIONID=' + $persistentStore.read(SESSION_KEY),
+            Origin: ORIGIN,
+            Referer: ORIGIN + '/Micro04/',
+          },
+          timeout: 15,
+          'auto-cookie': false,
+          'auto-redirect': false,
+        }, (error, response, body) => {
+          try {
+            if (error || response.status !== 200) {
+              throw new Error(error || 'HTTP ' + response.status);
+            }
+            resolve(JSON.parse(body));
+          } catch (failure) {
+            reject(new Error(`${method} 请求失败（${failure.message}）`));
+          }
+        });
+      });
+
+      // 只用于查询：失败会重试两次。锁号和申请支付重发可能产生重复订单，直接用 post。
+      async function query(method, values) {
+        const result = await post(method, values)
+          .catch(() => sleep(500).then(() => post(method, values)))
+          .catch(() => sleep(1000).then(() => post(method, values)));
+        if (String(result.rc) !== '1') {
+          throw new Error(result.msg || result.errormsg || `${method} 失败`);
+        }
+        return result;
+      }
+
+      function pick(list, field, name, label) {
+        const found = (list || []).filter(item => item[field] === name);
+        if (found.length > 1) {
+          throw new Error(`有 ${found.length} 个叫“${name}”的${label}，没法确定选哪个`);
+        }
+        if (!found.length) {
+          const names = [...new Set((list || []).map(item => item[field]))].join('、');
+          throw new Error(`没有叫“${name}”的${label}，${names ? '可选：' + names : '列表是空的'}`);
+        }
+        return found[0];
+      }
+
+      const payGuide = orderId => $persistentStore.read(PAYMENT_KEY + orderId)
+        ? `接下来付款：\n1. 回到微信小程序，随便选一个还有号的时段提交。\n2. 点“支付旧订单”。\n3. 核对订单号是 ${orderId}，再付款。`
+        : '手机里没有这一单的支付参数，付不了。到小程序随便选个时段提交，点“取消旧订单”，再重新锁号。';
+
+      async function openHospital() {
+        const open = () => query('onfirstdept', { funcId: FUNCTION_ID }).catch(error => {
+          throw new Error(`会话可能过期了，${REOPEN}（${error.message}）`);
+        });
+        const init = await open();
+        if (init.defaulthospitalinfo?.hospitalName === HOSPITAL) {
+          return init;
+        }
+        const route = { endpoint: 'homemin', cls: 'HomeminLogic' };
+        const { data } = await query('GetHospitalList', { ...route, funcId: FUNCTION_ID, sortType: 1 });
+        const { ecard_hosid, hospital_id } = pick(data, 'hospital_name', HOSPITAL, '院区');
+        await query('ChangeHospital', { ...route, ecard_hosid, hospital_id, hospital_name: escape(HOSPITAL) });
+        await query('sethosinmodule', { endpoint: 'pul', cls: 'pulcl', hospitalId: hospital_id });
+        const switched = await open();
+        if (switched.defaulthospitalinfo?.hospitalName !== HOSPITAL) {
+          throw new Error(`没能切换到${HOSPITAL}，先在小程序里切换再重试`);
+        }
+        return switched;
+      }
+
+      async function book() {
+        if (!$persistentStore.read(SESSION_KEY)) {
+          throw new Error(`还没有会话，${REOPEN}`);
+        }
+        const date = param('date');
+        const period = param('period');
+        const doctorName = param('doctor');
+        const init = await openHospital();
+        const person = param('patient')
+          ? pick(init.patientlist, 'patientName', param('patient'), '就诊人')
+          : init.defaultpatient;
+        if (!person?.patientId) {
+          throw new Error('没有可预约的就诊人，先在小程序里添加');
+        }
+
+        const { dept_code: parentId } = pick(init.firstdept, 'dept_name', param('department'), '一级科室');
+        const { seconddept } = await query('onseconddept', { deptType: 2, deptcode: parentId });
+        const { dept_code: deptCode } = pick(seconddept, 'dept_name', param('clinic'), '二级科室');
+        const dept = { deptCode, deptLevel: 2 };
+        const { timeList, parttimetype } = await query('GetEverydayReserveStatusList', {
+          ...dept, choiceType: 1, outpatientType: 2, parentDeptCode: parentId,
+        });
+        if (!timeList?.some(day => day.outpDate === date)) {
+          throw new Error(`${date} 不在可预约的日期里`);
+        }
+
+        const doctorQuery = { ...dept, choiceType: 1, doctType: 2, funcId: FUNCTION_ID, outpDate: date };
+        const { doclist } = await query('geteffdoctorlistext', { ...doctorQuery, parentId });
+        const onDuty = doclist?.filter(({ scheduleExtInfo: info }) => info?.morning || info?.afternoon);
+        const { doctor_no: doctorNo } = pick(onDuty, 'doctor_name', doctorName, '当天出诊医生');
+        const [periodField, slotField] = period === '上午' ? ['morning', 'atimeInfos'] : ['afternoon', 'ptimeInfos'];
+        const tried = new Set();
+
+        while (true) {
+          const detail = await query('getparttimebytime', { ...doctorQuery, doctorNo, parttimetype });
+          const schedule = detail[periodField]?.scheduleInfo;
+          const slots = schedule?.[slotField]?.filter(
+            slot => Number(slot.leaveNum) > 0 && String(slot.regFlag) === '1' && !tried.has(slot.partTimeId),
+          );
+          if (!slots?.length) {
+            throw new Error(tried.size ? `${period}的号刚被约满了` : `${period}没有可预约的号`);
+          }
+
+          const registerfee = schedule.reserveFee;
+          const outptyp = schedule.outpType || '';
+          const confirmation = await query('dispose', {
+            ...dept, doctorNo, funcId: FUNCTION_ID, outptyp, parentId, registerfee,
+          });
+          const { hospitalPayType, configInfo, registerConfig, payMode, paymoney } = confirmation;
+          const patient = [confirmation.defaultpatient, ...(confirmation.patientlist || [])]
+            .find(item => item?.patientId === person.patientId);
+          const fees = [schedule.clinicFee, schedule.otherFee, schedule.registrationFee].map(Number);
+          if (!patient?.cardNumber || !hospitalPayType || !configInfo || !fees.every(Number.isFinite)) {
+            throw new Error('医院返回的就诊卡、费用或支付信息不完整，没有提交');
+          }
+          const [clinicfee, other_fees, registrationfee] = fees;
+
+          if (param('action') !== 'lock') {
+            return [
+              `${doctorName} ${date} ${period}有号`,
+              slots.map(slot => `${slot.startTime} - ${slot.endTime}`).join('、'),
+              `就诊人 ${person.patientName} · 应付 ${paymoney} 元`,
+              '锁号会从最早的时段开始提交。',
+            ].join('\n');
+          }
+
+          for (const slot of slots) {
+            tried.add(slot.partTimeId);
+            const time = `${slot.startTime} - ${slot.endTime}`;
+            // 医院网页用 escape 编码中文字段。
+            const order = await post('doOrder', {
+              ...dept,
+              PartTimeId: slot.partTimeId,
+              accountId: hospitalPayType.account_id,
+              cardNumber: patient.cardNumber,
+              clinicfee,
+              defaulttype: 1,
+              doctorNo,
+              doctor_title: escape(schedule.doctorTitle),
+              hospitalName: escape(HOSPITAL),
+              isCancelLock: configInfo.isCancelLock,
+              mutual: 1,
+              other_fees,
+              outptyp,
+              parentId,
+              patientId: patient.patientId,
+              payMode,
+              paymoney,
+              paymore: confirmation.paymore,
+              ptimeinterval: time,
+              registerDate: date,
+              registerfee,
+              registrationfee,
+              scheduleId: slot.scheduleId,
+              schedule_alias: schedule.schedule_alias || '',
+              timeInterval: schedule.timeInterval,
+              undertaker: confirmation.undertaker,
+            }).catch(error => {
+              throw new Error(`${error.message}，号可能已经锁上了。再点一次“锁号”确认，提示有没付款的订单就是锁上了`);
+            });
+            const code = String(order.rc);
+            if (code === '-1' && /分时已约满|已无号源/.test(order.msg)) {
+              continue;
+            }
+            if (code === '2') {
+              return `已经有一个没付款的订单 ${order.orderId}，这次没有锁新的号。\n\n${payGuide(order.orderId)}`;
+            }
+            if (code !== '1') {
+              throw new Error(order.msg || order.errormsg || '医院没有受理');
+            }
+
+            const { orderId } = order;
+            const payMoney = order.registerfee ?? paymoney;
+            const summary = `锁号成功\n${doctorName} ${date} ${period} ${time}\n就诊人 ${person.patientName}\n订单号 ${orderId} · 应付 ${payMoney} 元\n`;
+            if (String(payMode) !== '10' || Number(payMoney) === 0) {
+              return `${summary}\n到小程序的挂号记录里核对。`;
+            }
+            const payment = await post('authorize', {
+              endpoint: 'pay',
+              cls: 'payfor',
+              accountId: hospitalPayType.account_id,
+              sourceOrderId: orderId,
+              payMoney,
+              patientId: patient.patientId,
+              busType: 5,
+              isautorefun: registerConfig?.is_automatic_money,
+              issupinquiry: registerConfig?.is_result,
+              funcId: FUNCTION_ID,
+              tradeOrderNo: order.tradeOrderNo,
+              payType: payMode,
+              mutual: 1,
+            }).catch(error => ({ msg: error.message }));
+            if (payment.package && payment.sign) {
+              $persistentStore.write(JSON.stringify(payment), PAYMENT_KEY + orderId);
+              return `${summary}\n${payGuide(orderId)}`;
+            }
+            return `${summary}\n医院没给支付参数：${payment.msg || '没有说明原因'}\n${payGuide(orderId)}`;
+          }
+        }
+      }
+
+      if ($request.url.includes('m=onfirstdept')) {
+        // 只记微信小程序的会话，支付宝小程序的锁了号也没法用微信付。
+        const session = /MicroMessenger/.test(header('user-agent')) && header('cookie').match(/JSESSIONID=([^;,\s]+)/);
+        if (session) {
+          $persistentStore.write(session[1], SESSION_KEY);
+        }
+        $done({});
+      } else if ($request.method === 'POST') {
+        book().catch(error => '没有完成：' + error.message).then(text => reply('text/plain', text));
+      } else {
+        reply('text/html', PAGE);
+      }
