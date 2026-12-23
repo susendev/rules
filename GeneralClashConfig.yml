@@ -50,6 +50,7 @@ dns:
   nameserver:
     - https://1.0.0.1/dns-query
   nameserver-policy:
+    "+.ts.net": "ts://Tailscale"
     "geosite:cn": https://dns.alidns.com/dns-query
   # 使用直连 DoH 解析代理节点域名，避免循环依赖。
   proxy-server-nameserver:
