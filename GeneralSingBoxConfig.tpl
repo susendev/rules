@@ -48,12 +48,16 @@
       {% for asn in [401518, 20473, 399358, 132203, 211157, 44907, 59930, 62014, 62041] %}
       {
         "type": "remote", "tag": "geoip-as{{ asn }}", "format": "binary",
-        "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/asn/AS{{ asn }}.srs"
+        "url": "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/asn/AS{{ asn }}.srs"
       },
       {% endfor %}
       {
         "type": "remote", "tag": "geosite-cn", "format": "binary",
-        "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/cn.srs"
+        "url": "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/cn.srs"
+      },
+      {
+        "type": "remote", "tag": "geoip-cn", "format": "binary",
+        "url": "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geoip/cn.srs"
       }
     ],
     "rules": [
