@@ -45,6 +45,12 @@
     "default_domain_resolver": {"server": "ali", "strategy": "ipv4_only"},
     "default_http_client": "rules",
     "rule_set": [
+      {% for asn in [401518, 20473, 399358, 132203, 211157, 44907, 59930, 62014, 62041] %}
+      {
+        "type": "remote", "tag": "geoip-as{{ asn }}", "format": "binary",
+        "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/asn/AS{{ asn }}.srs"
+      },
+      {% endfor %}
       {
         "type": "remote", "tag": "geosite-cn", "format": "binary",
         "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/cn.srs"
@@ -58,7 +64,7 @@
       {"port": 53, "action": "hijack-dns"},
       {"preferred_by": "Tailscale", "action": "route", "outbound": "Tailscale"},
       {"ip_cidr": "100.64.0.0/10", "action": "route", "outbound": "Tailscale"},
-      {% if default(request.block, "") == "1" %}
+      {% if default(request.block, "1") != "0" %}
       {{ split(fetch(local.hijacking), "\n", "entries") }}
       {% for entry in entries %}
       {{ split(entry, ",", "fields") }}
