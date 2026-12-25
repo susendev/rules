@@ -8,13 +8,7 @@
     {"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 7897}
   ],
   "http_clients": [
-    {% if default(request.rules_key, "") != "" %}
-    {{ set("rules_base", "https://sub.susen.dev/rules") }}
-    {"tag": "rules", "headers": {"Authorization": "Basic {{ request.rules_key }}"}}
-    {% else %}
-    {{ set("rules_base", "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing") }}
     {"tag": "rules"}
-    {% endif %}
   ],
   "dns": {
     "servers": [
@@ -54,16 +48,16 @@
       {% for asn in [401518, 20473, 399358, 132203, 211157, 44907, 59930, 62014, 62041] %}
       {
         "type": "remote", "tag": "geoip-as{{ asn }}", "format": "binary",
-        "url": "{{ rules_base }}/asn/AS{{ asn }}.srs"
+        "url": "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/asn/AS{{ asn }}.srs"
       },
       {% endfor %}
       {
         "type": "remote", "tag": "geosite-cn", "format": "binary",
-        "url": "{{ rules_base }}/geo/geosite/cn.srs"
+        "url": "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/cn.srs"
       },
       {
         "type": "remote", "tag": "geoip-cn", "format": "binary",
-        "url": "{{ rules_base }}/geo/geoip/cn.srs"
+        "url": "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geoip/cn.srs"
       }
     ],
     "rules": [
