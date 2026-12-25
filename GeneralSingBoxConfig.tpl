@@ -8,7 +8,7 @@
     {"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 7897}
   ],
   "http_clients": [
-    {"tag": "rules", "detour": "🚀 节点选择"}
+    {"tag": "rules"}
   ],
   "dns": {
     "servers": [
