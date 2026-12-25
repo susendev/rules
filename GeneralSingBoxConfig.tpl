@@ -51,7 +51,7 @@
       }
     ],
     "rules": [
-      {% if default(request.orca, "") == "1" %}
+      {% if default(request.tailscale, "") == "1" %}
       {"inbound": "Tailscale", "network": "tcp", "port": 6768, "ip_cidr": "127.0.0.1/32", "action": "route", "outbound": "DIRECT"},
       {% endif %}
       {"inbound": "Tailscale", "action": "reject"},
