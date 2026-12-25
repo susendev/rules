@@ -41,7 +41,7 @@
     "strategy": "ipv4_only"
   },
   "route": {
-    "auto_detect_interface": true,
+    "auto_detect_interface": {{ default(request.ios, "") != "1" }},
     "default_domain_resolver": {"server": "ali", "strategy": "ipv4_only"},
     "default_http_client": "rules",
     "rule_set": [
