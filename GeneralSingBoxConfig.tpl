@@ -4,7 +4,7 @@
     {"type": "tailscale", "tag": "Tailscale", "state_directory": "tailscale"}
   ],
   "inbounds": [
-    {"type": "tun", "tag": "tun-in", "address": ["172.31.255.1/30"], "mtu": 1500, "auto_route": true, "stack": "mixed"},
+    {"type": "tun", "tag": "tun-in", "address": ["172.31.255.1/30"], "mtu": 1500, "auto_route": true},
     {"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 7897}
   ],
   "http_clients": [
