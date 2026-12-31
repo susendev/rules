@@ -68,19 +68,26 @@
       {"port": 53, "action": "hijack-dns"},
       {"preferred_by": "Tailscale", "action": "route", "outbound": "Tailscale"},
       {"ip_cidr": "100.64.0.0/10", "action": "route", "outbound": "Tailscale"},
+      {{ set("blocked", fetch(local.advertising_lite)) }}
       {% if default(request.block, "1") != "0" %}
-      {{ split(fetch(local.hijacking), "\n", "entries") }}
+      {{ append("blocked", "\n" + fetch(local.hijacking)) }}
+      {% endif %}
+      {{ split(blocked, "\n", "entries") }}
       {% for entry in entries %}
       {{ split(entry, ",", "fields") }}
       {% if startsWith(entry, "DOMAIN,") %}
-      {"domain": "{{ at(fields, 1) }}", "action": "reject"},
+      {{ set("blocked_rules.domain.-", at(fields, 1)) }}
       {% else if startsWith(entry, "DOMAIN-SUFFIX,") %}
-      {"domain_suffix": "{{ at(fields, 1) }}", "action": "reject"},
+      {{ set("blocked_rules.domain_suffix.-", at(fields, 1)) }}
+      {% else if startsWith(entry, "DOMAIN-KEYWORD,") %}
+      {{ set("blocked_rules.domain_keyword.-", at(fields, 1)) }}
       {% else if startsWith(entry, "IP-CIDR,") or startsWith(entry, "IP-CIDR6,") %}
-      {"ip_cidr": "{{ at(fields, 1) }}", "action": "reject"},
+      {{ set("blocked_rules.ip_cidr.-", at(fields, 1)) }}
       {% endif %}
       {% endfor %}
-      {% endif %}
+      {% for field, values in blocked_rules %}
+      {"{{ field }}": {{ values }}, "action": "reject"},
+      {% endfor %}
       {"rule_set": "geosite-cn", "action": "resolve", "server": "ali", "strategy": "ipv4_only"}
     ]
   },
